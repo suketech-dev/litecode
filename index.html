@@ -477,11 +477,25 @@
 
     async function apiFetch(url, options = {}) {
       const headers = { ...(options.headers || {}), "X-LiteCode-Token": TOKEN };
-      const res = await fetch(url, { ...options, headers });
+      let res;
+      try {
+        res = await fetch(url, { ...options, headers });
+      } catch (err) {
+        setStatus("Connection lost — check local server");
+        throw err;
+      }
       if (res.status === 403) {
         setStatus("Session expired — refresh page");
       }
       return res;
+    }
+
+    async function readJsonSafe(res) {
+      try {
+        return await res.json();
+      } catch {
+        return {};
+      }
     }
     function setStatus(msg, tone = "") {
       const el = $("status");
@@ -564,7 +578,12 @@
       }
     }
 
+    const hasUnsavedUntitled = () => !activePath && editor.value.length > 0;
+
     function switchTab(path) {
+      if (hasUnsavedUntitled() && path !== activePath) {
+        if (!confirm("Discard unsaved text in the current untitled editor?")) return;
+      }
       syncActiveTabFromEditor();
       const tab = getTab(path);
       if (!tab) return;
@@ -646,27 +665,58 @@
       }
     }
 
+    let loadFilesSeq = 0;
+    let openFileSeq = 0;
+    const openInFlight = new Map();
+    const savingPaths = new Set();
+
     async function loadFiles() {
-      const res = await apiFetch("/api/files");
-      const data = await res.json();
-      if (!res.ok) return setStatus(data.error || "Load failed");
-      $("ws-path").textContent = data.workspace;
-      allFiles = data.files || [];
-      renderFiles();
+      const reqId = ++loadFilesSeq;
+      try {
+        const res = await apiFetch("/api/files");
+        const data = await readJsonSafe(res);
+        if (reqId !== loadFilesSeq) return;
+        if (!res.ok) return setStatus(data.error || "Load failed");
+        $("ws-path").textContent = data.workspace;
+        allFiles = data.files || [];
+        renderFiles();
+      } catch (err) {
+        if (reqId === loadFilesSeq) setStatus(err.message || "Load failed");
+      }
     }
 
     async function openFile(path) {
+      const reqId = ++openFileSeq;
       if (getTab(path)) {
         switchTab(path);
         return;
       }
-      const res = await apiFetch(`/api/file?path=${encodeURIComponent(path)}`);
-      const data = await res.json();
-      if (!res.ok) return setStatus(data.error || "Open failed");
-      syncActiveTabFromEditor();
-      tabs.push({ path: data.path, content: data.content, savedContent: data.content, scrollTop: 0 });
-      switchTab(data.path);
-      setStatus("Opened");
+      let task = openInFlight.get(path);
+      if (!task) {
+        task = (async () => {
+          const res = await apiFetch(`/api/file?path=${encodeURIComponent(path)}`);
+          const data = await readJsonSafe(res);
+          return { res, data };
+        })();
+        openInFlight.set(path, task);
+        task.finally(() => openInFlight.delete(path));
+      }
+      try {
+        const { res, data } = await task;
+        if (!res.ok) {
+          if (reqId === openFileSeq) setStatus(data.error || "Open failed");
+          return;
+        }
+        syncActiveTabFromEditor();
+        if (!getTab(data.path)) {
+          tabs.push({ path: data.path, content: data.content, savedContent: data.content, scrollTop: 0 });
+        }
+        if (reqId !== openFileSeq) return renderTabs();
+        switchTab(data.path);
+        setStatus("Opened");
+      } catch (err) {
+        if (reqId === openFileSeq) setStatus(err.message || "Open failed");
+      }
     }
 
     async function saveFile() {
@@ -679,17 +729,29 @@
       }
       syncActiveTabFromEditor();
       const tab = getTab(activePath);
-      const res = await apiFetch("/api/file", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: activePath, content: tab.content }),
-      });
-      const data = await res.json();
-      if (!res.ok) return setStatus(data.error || "Save failed");
-      tab.savedContent = tab.content;
-      renderTabs();
-      setStatus("Saved");
-      loadFiles();
+      const targetPath = activePath;
+      if (!tab || savingPaths.has(targetPath)) return;
+      const sentContent = tab.content;
+      savingPaths.add(targetPath);
+      $("save-btn").disabled = true;
+      try {
+        const res = await apiFetch("/api/file", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: targetPath, content: sentContent }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) return setStatus(data.error || "Save failed");
+        tab.savedContent = sentContent;
+        renderTabs();
+        setStatus(tab.content === tab.savedContent ? "Saved" : "Saved (new edits pending)");
+        loadFiles();
+      } catch (err) {
+        setStatus(err.message || "Save failed");
+      } finally {
+        savingPaths.delete(targetPath);
+        $("save-btn").disabled = false;
+      }
     }
 
     async function newFile() {
@@ -768,15 +830,18 @@
       }
       $("search-count").textContent = searchMatches.length ? `0/${searchMatches.length}` : "0/0";
     }
-    function jumpToMatch(step) {
+    function jumpToMatch(step, shouldFocus = true) {
       if (!searchInput.value) return;
       if (!searchMatches.length) { computeMatches(); if (!searchMatches.length) return; }
       searchIndex = (searchIndex + step + searchMatches.length) % searchMatches.length;
       const m = searchMatches[searchIndex];
-      editor.focus();
-      editor.setSelectionRange(m.start, m.end);
+      if (shouldFocus) {
+        editor.focus();
+        editor.setSelectionRange(m.start, m.end);
+      }
       const lineBefore = editor.value.slice(0, m.start).split("\n").length;
-      editor.scrollTop = Math.max(0, (lineBefore - 3) * 19.5);
+      const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 19.5;
+      editor.scrollTop = Math.max(0, (lineBefore - 3) * lineHeight);
       $("lines").scrollTop = editor.scrollTop;
       $("search-count").textContent = `${searchIndex + 1}/${searchMatches.length}`;
       updateCursorStatus();
@@ -907,7 +972,7 @@
 
     /* Events */
     window.addEventListener("beforeunload", (e) => {
-      if (hasAnyDirty()) { e.preventDefault(); e.returnValue = ""; }
+      if (hasAnyDirty() || hasUnsavedUntitled()) { e.preventDefault(); e.returnValue = ""; }
     });
     window.addEventListener("keydown", (e) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -978,9 +1043,9 @@
       }
     });
 
-    searchInput.addEventListener("input", () => { computeMatches(); if (searchMatches.length) jumpToMatch(1); });
+    searchInput.addEventListener("input", () => { computeMatches(); if (searchMatches.length) jumpToMatch(0, false); });
     searchInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { e.preventDefault(); jumpToMatch(e.shiftKey ? -1 : 1); }
+      if (e.key === "Enter") { e.preventDefault(); jumpToMatch(e.shiftKey ? -1 : 1, true); }
       else if (e.key === "Escape") closeSearch();
     });
     $("search-next").onclick = () => jumpToMatch(1);
@@ -1165,25 +1230,37 @@
         $("term-cmd").value = termHistIdx === -1 ? "" : termHistory[termHistory.length - 1 - termHistIdx];
       }
     });
+    let termRunning = false;
     $("term-form").onsubmit = async (e) => {
       e.preventDefault();
-      const cmd = $("term-cmd").value.trim();
-      if (!cmd) return;
+      const cmdInput = $("term-cmd");
+      const cmd = cmdInput.value.trim();
+      if (!cmd || termRunning) return;
+      termRunning = true;
+      cmdInput.disabled = true;
       termHistory.push(cmd);
       termHistIdx = -1;
-      $("term-cmd").value = "";
+      cmdInput.value = "";
       const out = $("term-out");
       out.textContent += `\n$ ${cmd}\n`;
-      const res = await apiFetch("/api/terminal", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cmd }),
-      });
-      const data = await res.json();
-      if (!res.ok) out.textContent += `[error] ${data.error}\n`;
-      else {
-        out.textContent += (data.stdout || "") + (data.stderr || "");
-        if (data.exit_code !== 0) out.textContent += `[exit ${data.exit_code}]\n`;
+      try {
+        const res = await apiFetch("/api/terminal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) out.textContent += `[error] ${data.error || res.status}\n`;
+        else {
+          out.textContent += (data.stdout || "") + (data.stderr || "");
+          if (data.exit_code !== 0) out.textContent += `[exit ${data.exit_code}]\n`;
+        }
+      } catch (err) {
+        out.textContent += `[error] ${err.message}\n`;
+      } finally {
+        termRunning = false;
+        cmdInput.disabled = false;
+        cmdInput.focus();
       }
       out.scrollTop = out.scrollHeight;
     };
