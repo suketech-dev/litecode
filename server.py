@@ -63,6 +63,64 @@ def safe_path(rel_path: str, base: Path = None) -> Path:
     return target
 
 
+
+def run_git(args: list, timeout: int = 15, base: Path = None) -> dict:
+    import subprocess
+    ws = (base if base is not None else get_workspace()).resolve()
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(ws),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "exit_code": proc.returncode,
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "stdout": "", "stderr": "Git command timed out", "exit_code": -1}
+    except FileNotFoundError:
+        return {"ok": False, "stdout": "", "stderr": "git not found on PATH", "exit_code": -1}
+
+
+def safe_rel_git_path(rel_path: str, base: Path = None) -> str:
+    ws = (base if base is not None else get_workspace()).resolve()
+    target = safe_path(rel_path, base=ws)
+    if target == ws:
+        raise ValueError("Invalid path")
+    return target.relative_to(ws).as_posix()
+
+
+def parse_git_status(output: str):
+    branch = ""
+    files = []
+    for line in output.splitlines():
+        if line.startswith("## "):
+            branch = line[3:].split("...")[0].strip()
+            continue
+        if len(line) < 4:
+            continue
+        xy = line[:2]
+        path = line[3:].strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        files.append({
+            "path": path,
+            "code": xy,
+            "staged": xy[0] not in (" ", "?"),
+            "unstaged": xy[1] != " ",
+            "untracked": xy == "??",
+        })
+    return branch, files
+
+
 def list_files(max_files: int = 1000, base: Path = None):
     ws = base if base is not None else get_workspace()
     items = []
@@ -139,6 +197,32 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self._is_authorized():
             return self._send_json(403, {"error": "Unauthorized"})
+
+        if parsed.path == "/api/git/status":
+            ws = get_workspace()
+            res = run_git(["status", "--porcelain=v1", "-b"], base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": res["stderr"].strip() or "Not a git repository"})
+            branch, files = parse_git_status(res["stdout"])
+            remote_res = run_git(["remote", "get-url", "origin"], base=ws)
+            remote = remote_res["stdout"].strip() if remote_res["ok"] else ""
+            return self._send_json(200, {"branch": branch, "remote": remote, "files": files})
+
+        if parsed.path == "/api/git/diff":
+            from urllib.parse import parse_qs
+            ws = get_workspace()
+            qs = parse_qs(parsed.query)
+            raw_path = qs.get("path", [""])[0]
+            try:
+                rel = safe_rel_git_path(raw_path, base=ws)
+            except Exception as err:
+                return self._send_json(400, {"error": str(err)})
+            staged = qs.get("staged", ["0"])[0] == "1"
+            args = ["diff", "--cached", "--", rel] if staged else ["diff", "--", rel]
+            res = run_git(args, base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": res["stderr"].strip() or "Diff failed"})
+            return self._send_json(200, {"path": rel, "diff": truncate_output(res["stdout"])})
 
         if parsed.path == "/api/files":
             ws = get_workspace()
@@ -362,6 +446,55 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"ok": True, "path": rel})
             except Exception as exc:
                 return self._send_json(400, {"error": str(exc)})
+
+        if parsed.path == "/api/git/stage":
+            ws = get_workspace()
+            payload = self._read_json()
+            try:
+                rel = safe_rel_git_path(payload.get("path", ""), base=ws)
+            except Exception as err:
+                return self._send_json(400, {"error": str(err)})
+            res = run_git(["add", "--", rel], base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": res["stderr"].strip() or "Stage failed"})
+            return self._send_json(200, {"ok": True})
+
+        if parsed.path == "/api/git/unstage":
+            ws = get_workspace()
+            payload = self._read_json()
+            try:
+                rel = safe_rel_git_path(payload.get("path", ""), base=ws)
+            except Exception as err:
+                return self._send_json(400, {"error": str(err)})
+            res = run_git(["restore", "--staged", "--", rel], base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": res["stderr"].strip() or "Unstage failed"})
+            return self._send_json(200, {"ok": True})
+
+        if parsed.path == "/api/git/commit":
+            ws = get_workspace()
+            payload = self._read_json()
+            msg = (payload.get("message") or "").strip()
+            if not msg:
+                return self._send_json(400, {"error": "Commit message required"})
+            res = run_git(["commit", "-m", msg], base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": (res["stderr"] or res["stdout"]).strip()})
+            return self._send_json(200, {"ok": True, "output": truncate_output(res["stdout"])})
+
+        if parsed.path == "/api/git/pull":
+            ws = get_workspace()
+            res = run_git(["pull", "--ff-only"], timeout=30, base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": (res["stderr"] or res["stdout"]).strip()})
+            return self._send_json(200, {"ok": True, "output": truncate_output(res["stdout"] + res["stderr"])})
+
+        if parsed.path == "/api/git/push":
+            ws = get_workspace()
+            res = run_git(["push"], timeout=30, base=ws)
+            if not res["ok"]:
+                return self._send_json(400, {"error": (res["stderr"] or res["stdout"]).strip()})
+            return self._send_json(200, {"ok": True, "output": truncate_output(res["stdout"] + res["stderr"])})
 
         if parsed.path == "/api/terminal":
             cmd = (body.get("cmd") or "").strip()
