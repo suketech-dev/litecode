@@ -35,7 +35,9 @@
       --text-terminal: #c9d1d9;
       --text-hint: #bbbbbb;
       --accent: #007acc;
-      --accent-hover: #0d8ae0;
+      --accent-hover: #006bb3;
+      --accent-text: #4fc1ff;
+      --danger-on-active: #ff8080;
       --accent-active: #0062a3;
       --danger: #f14c4c;
       --warning: #cca700;
@@ -364,17 +366,24 @@
     .palette-item:hover,
     .palette-item.selected { background: var(--accent); color: var(--text-inverse); }
     .palette-hint { color: var(--text-hint); font-size: var(--fs-xs); }
-    .git-panel { border-top: 1px solid var(--border-subtle); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .git-panel { border-top: 1px solid var(--border-subtle); padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
     .git-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-xs); color: var(--text-muted); gap: 4px; }
     .git-branch { color: var(--text-primary); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .git-actions { display: flex; gap: 4px; flex-shrink: 0; }
-    .git-msg { width: 100%; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-control); border-radius: var(--radius-sm); padding: 4px 6px; font-size: var(--fs-sm); }
+    .git-msg { width: 100%; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-control); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); font-size: var(--fs-sm); }
     .git-list { max-height: 150px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
     .git-row { display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); padding: 2px 4px; border-radius: var(--radius-xs); }
     .git-row:hover { background: var(--bg-hover, #2e2e30); }
     .git-code { font-family: var(--font-mono); color: var(--warning); width: 20px; flex-shrink: 0; }
     .git-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; background: none; border: 0; color: var(--text-primary); text-align: left; padding: 0; }
-    .git-diff-box { white-space: pre; overflow: auto; max-height: 180px; background: var(--bg-terminal); color: var(--text-terminal); font-family: var(--font-mono); font-size: var(--fs-xs); padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); margin: 0; }
+    .git-diff-box { white-space: pre; overflow: auto; max-height: 180px; background: var(--bg-terminal); color: var(--text-terminal); font-family: var(--font-mono); font-size: var(--fs-xs); padding: var(--sp-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); margin: 0; }
+    .palette-item.selected .palette-hint,
+    .palette-item:hover .palette-hint { color: var(--text-inverse); }
+    .term-in span { color: var(--accent-text); }
+    .file-item.active .icon-btn.del:hover { color: var(--danger-on-active); }
+    textarea#editor:focus-visible,
+    .term-in input:focus-visible,
+    .palette input:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   </style>
 </head>
 <body>
@@ -385,7 +394,7 @@
     </div>
     <div style="display:flex;gap:6px;align-items:center;">
       <span class="status" id="status" aria-live="polite">Ready</span>
-      <button class="btn" id="palette-btn" title="Quick Open / Commands (Cmd/Ctrl+P)">⌘P</button>
+      <button class="btn" id="palette-btn" title="Quick Open / Commands (Cmd/Ctrl+P)" aria-label="Quick Open and Commands">⌘P</button>
       <button class="btn" id="open-folder-btn" title="Switch workspace folder">Open Folder</button>
       <button class="btn" id="open-file-btn" title="Open file by path">Open</button>
       <button class="btn" id="new-file-btn">+ File</button>
@@ -397,7 +406,7 @@
   <aside>
     <div class="pane-head">
       <span>Explorer</span>
-      <button class="btn sm" id="refresh-btn" title="Refresh">↻</button>
+      <button class="btn sm" id="refresh-btn" title="Refresh" aria-label="Refresh files">↻</button>
     </div>
     <div class="filter-wrap">
       <input id="file-filter" type="text" aria-label="Filter files" placeholder="Filter files..." autocomplete="off" />
@@ -420,16 +429,16 @@
   </aside>
 
   <main>
-    <div class="tabs" id="tabs"></div>
+    <div class="tabs" id="tabs" role="tablist" aria-label="Open files"></div>
     <div class="search-bar" id="search-bar">
       <input id="search-input" type="text" aria-label="Find in current file" placeholder="Find (Cmd/Ctrl+F)" autocomplete="off" />
       <span class="status" id="search-count" aria-live="polite">0/0</span>
-      <button class="btn sm" id="search-prev" title="Previous">↑</button>
-      <button class="btn sm" id="search-next" title="Next">↓</button>
+      <button class="btn sm" id="search-prev" title="Previous" aria-label="Previous match">↑</button>
+      <button class="btn sm" id="search-next" title="Next" aria-label="Next match">↓</button>
       <input id="replace-input" type="text" aria-label="Replace with" placeholder="Replace with..." autocomplete="off" />
       <button class="btn sm" id="replace-one">Replace</button>
       <button class="btn sm" id="replace-all">All</button>
-      <button class="btn sm" id="search-close" title="Close (Esc)">✕</button>
+      <button class="btn sm" id="search-close" title="Close (Esc)" aria-label="Close find bar">✕</button>
     </div>
     <div class="editor-wrap">
       <div class="lines" id="lines" aria-hidden="true">1</div>
@@ -445,7 +454,7 @@
         <button class="btn sm" id="term-clear-btn">Clear</button>
       </div>
     </div>
-    <pre id="term-out"></pre>
+    <pre id="term-out" role="log" aria-live="polite"></pre>
     <form class="term-in" id="term-form">
       <span>$</span>
       <input id="term-cmd" aria-label="Terminal command" placeholder="Enter command (↑/↓ for history)" autocomplete="off" />
@@ -468,7 +477,7 @@
   <div class="palette-backdrop" id="palette-backdrop">
     <div class="palette" role="dialog" aria-modal="true" aria-label="Quick Open and Command Palette">
       <input id="palette-input" type="text" aria-label="Quick open or command input" placeholder="Type filename or '>' for commands..." autocomplete="off" />
-      <div class="palette-list" id="palette-list"></div>
+      <div class="palette-list" id="palette-list" role="listbox" aria-label="Quick Open results"></div>
     </div>
   </div>
 
@@ -581,6 +590,8 @@
         const closeBtn = document.createElement("button");
         closeBtn.className = "tab-close";
         closeBtn.textContent = "×";
+        closeBtn.setAttribute("aria-label", `Close ${tab.path}`);
+        closeBtn.title = "Close tab";
         closeBtn.onclick = (e) => { e.stopPropagation(); closeTab(tab.path); };
         el.appendChild(closeBtn);
         el.setAttribute("role", "tab");
