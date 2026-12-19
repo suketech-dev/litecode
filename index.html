@@ -364,6 +364,17 @@
     .palette-item:hover,
     .palette-item.selected { background: var(--accent); color: var(--text-inverse); }
     .palette-hint { color: var(--text-hint); font-size: var(--fs-xs); }
+    .git-panel { border-top: 1px solid var(--border-subtle); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .git-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-xs); color: var(--text-muted); gap: 4px; }
+    .git-branch { color: var(--text-primary); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .git-actions { display: flex; gap: 4px; flex-shrink: 0; }
+    .git-msg { width: 100%; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-control); border-radius: var(--radius-sm); padding: 4px 6px; font-size: var(--fs-sm); }
+    .git-list { max-height: 150px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+    .git-row { display: flex; align-items: center; gap: 6px; font-size: var(--fs-xs); padding: 2px 4px; border-radius: var(--radius-xs); }
+    .git-row:hover { background: var(--bg-hover, #2e2e30); }
+    .git-code { font-family: var(--font-mono); color: var(--warning); width: 20px; flex-shrink: 0; }
+    .git-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; background: none; border: 0; color: var(--text-primary); text-align: left; padding: 0; }
+    .git-diff-box { white-space: pre; overflow: auto; max-height: 180px; background: var(--bg-terminal); color: var(--text-terminal); font-family: var(--font-mono); font-size: var(--fs-xs); padding: 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); margin: 0; }
   </style>
 </head>
 <body>
@@ -392,6 +403,20 @@
       <input id="file-filter" type="text" aria-label="Filter files" placeholder="Filter files..." autocomplete="off" />
     </div>
     <div class="file-list" id="file-list"></div>
+    <section class="git-panel" id="git-panel" aria-label="Source Control">
+      <div class="git-head">
+        <span class="git-branch" id="git-branch">git: —</span>
+        <div class="git-actions">
+          <button class="icon-btn" id="git-refresh-btn" title="Refresh Git Status" aria-label="Refresh Git Status">↻</button>
+          <button class="btn" id="git-pull-btn">Pull</button>
+          <button class="btn" id="git-push-btn">Push</button>
+        </div>
+      </div>
+      <div class="git-list" id="git-list" role="list"></div>
+      <input class="git-msg" id="git-commit-msg" type="text" placeholder="Commit message..." aria-label="Commit message" />
+      <button class="btn primary" id="git-commit-btn">Commit</button>
+      <pre class="git-diff-box" id="git-diff-out" hidden></pre>
+    </section>
   </aside>
 
   <main>
@@ -1265,7 +1290,123 @@
       out.scrollTop = out.scrollHeight;
     };
 
+    let gitBusy = false;
+    function setGitButtonsDisabled(disabled) {
+      ["git-refresh-btn", "git-pull-btn", "git-push-btn", "git-commit-btn"].forEach((id) => {
+        const el = $(id);
+        if (el) el.disabled = disabled;
+      });
+    }
+    async function loadGitStatus() {
+      try {
+        const res = await apiFetch("/api/git/status");
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          $("git-branch").textContent = "git: unavailable";
+          $("git-list").textContent = "";
+          return;
+        }
+        $("git-branch").textContent = data.branch ? `⎇ ${data.branch}` : "git: detached";
+        renderGitList(data.files || []);
+      } catch {
+        $("git-branch").textContent = "git: error";
+      }
+    }
+    function renderGitList(files) {
+      const list = $("git-list");
+      list.innerHTML = "";
+      if (!files.length) {
+        const empty = document.createElement("div");
+        empty.className = "git-row";
+        empty.textContent = "Working tree clean";
+        list.appendChild(empty);
+        return;
+      }
+      for (const f of files) {
+        const row = document.createElement("div");
+        row.className = "git-row";
+        row.setAttribute("role", "listitem");
+        const code = document.createElement("span");
+        code.className = "git-code";
+        code.textContent = f.code.trim() || "?";
+        const pathBtn = document.createElement("button");
+        pathBtn.className = "git-path";
+        pathBtn.textContent = f.path;
+        pathBtn.title = "View diff";
+        pathBtn.onclick = () => showGitDiff(f.path, f.staged && !f.unstaged);
+        const toggleBtn = document.createElement("button");
+        toggleBtn.className = "icon-btn";
+        toggleBtn.textContent = f.staged ? "−" : "+";
+        toggleBtn.setAttribute("aria-label", f.staged ? `Unstage ${f.path}` : `Stage ${f.path}`);
+        toggleBtn.title = f.staged ? "Unstage" : "Stage";
+        toggleBtn.onclick = () => toggleGitStage(f.path, f.staged);
+        row.append(code, pathBtn, toggleBtn);
+        list.appendChild(row);
+      }
+    }
+    async function showGitDiff(path, staged = false) {
+      const box = $("git-diff-out");
+      try {
+        const res = await apiFetch(`/api/git/diff?path=${encodeURIComponent(path)}&staged=${staged ? 1 : 0}`);
+        const data = await readJsonSafe(res);
+        if (!res.ok) return setStatus(data.error || "Diff failed");
+        box.textContent = data.diff || "(no text diff — possibly untracked or binary)";
+        box.hidden = false;
+      } catch (err) {
+        setStatus(err.message || "Diff failed");
+      }
+    }
+    async function toggleGitStage(path, isStaged) {
+      const endpoint = isStaged ? "/api/git/unstage" : "/api/git/stage";
+      try {
+        const res = await apiFetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) return setStatus(data.error || "Git stage failed");
+        await loadGitStatus();
+      } catch (err) {
+        setStatus(err.message || "Git stage failed");
+      }
+    }
+    async function runGitAction(endpoint, payload, label) {
+      if (gitBusy) return;
+      gitBusy = true;
+      setGitButtonsDisabled(true);
+      setStatus(`${label}...`);
+      try {
+        const res = await apiFetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {}),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) return setStatus(data.error || `${label} failed`);
+        if (endpoint === "/api/git/commit") $("git-commit-msg").value = "";
+        $("git-diff-out").hidden = true;
+        setStatus(`${label} complete`);
+        await loadGitStatus();
+        if (endpoint === "/api/git/pull") await loadFiles();
+      } catch (err) {
+        setStatus(err.message || `${label} failed`);
+      } finally {
+        gitBusy = false;
+        setGitButtonsDisabled(false);
+      }
+    }
+    $("git-refresh-btn").onclick = loadGitStatus;
+    $("git-pull-btn").onclick = () => runGitAction("/api/git/pull", {}, "Pulling");
+    $("git-push-btn").onclick = () => runGitAction("/api/git/push", {}, "Pushing");
+    $("git-commit-btn").onclick = () => {
+      const message = $("git-commit-msg").value.trim();
+      if (!message) return setStatus("Enter a commit message");
+      runGitAction("/api/git/commit", { message }, "Committing");
+    };
+
     loadFiles();
+    loadGitStatus();
     updateCursorStatus();
   </script>
 </body>
